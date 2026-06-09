@@ -1299,7 +1299,7 @@ class SyncEngine {
 				// Ensure deltaChanges is empty before we query /delta
 				deltaChanges = null;
 				// Perform Garbage Collection
-				GC.collect();
+				if (responseBundleCount % 100 == 0) { GC.collect(); }  // throttled: a full GC every bundle is O(n^2) on large drives (jsonItemsToProcess grows unbounded during enumeration)
 				
 				// getDeltaChangesByItemId has the re-try logic for transient errors
 				deltaChanges = getDeltaChangesByItemId(driveIdToQuery, itemIdToQuery, currentDeltaLink, getDeltaDataOneDriveApiInstance);
@@ -1419,7 +1419,7 @@ class SyncEngine {
 				// Clear up this data
 				jsonArrayToProcess = null;
 				// Perform Garbage Collection
-				GC.collect();
+				if (responseBundleCount % 100 == 0) { GC.collect(); }  // throttled: a full GC every bundle is O(n^2) on large drives (jsonItemsToProcess grows unbounded during enumeration)
 				
 				// Is latestDeltaLink matching deltaChanges["@odata.deltaLink"].str ?
 				if ("@odata.deltaLink" in deltaChanges) {
@@ -1432,7 +1432,7 @@ class SyncEngine {
 				// Cleanup deltaChanges as this is no longer needed
 				deltaChanges = null;
 				// Perform Garbage Collection
-				GC.collect();
+				if (responseBundleCount % 100 == 0) { GC.collect(); }  // throttled: a full GC every bundle is O(n^2) on large drives (jsonItemsToProcess grows unbounded during enumeration)
 				
 				// Sleep for a while to avoid busy-waiting
 				Thread.sleep(dur!"msecs"(100)); // Adjust the sleep duration as needed
