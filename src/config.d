@@ -356,6 +356,14 @@ class ApplicationConfig {
 		// 0 disables streaming (accumulate the whole drive, original upstream behaviour).
 		longValues["stream_flush_threshold"] = 5000;
 
+		// Convergence passes after a FULL online enumeration. A full /delta enumeration is not a
+		// point-in-time snapshot: items that move/change while it is running can leave the local
+		// state transiently inconsistent. After a full enumeration completes and its deltaLink is
+		// saved, re-run /delta from that deltaLink until a pass applies nothing (converged) or this
+		// many extra passes have run. Each pass is a cheap incremental changeset. 0 disables the
+		// loop (rely on the next monitor cycle to converge, as upstream does).
+		longValues["delta_convergence_max_passes"] = 3;
+
 		// Do we wish to upload only?
 		boolValues["upload_only"] = false;
 		// Do we need to check for the .nomount file on the mount point?
@@ -364,6 +372,12 @@ class ApplicationConfig {
 		boolValues["check_nosync"] = false;
 		// Do we wish to download only?
 		boolValues["download_only"] = false;
+		// Resume an interrupted FULL online enumeration from the last committed bundle instead of
+		// restarting from scratch. The @odata.nextLink checkpoint is persisted to a 'delta_resume'
+		// sidecar file (NOT the item database, so no schema change / --resync) after each streaming
+		// flush, and cleared once the enumeration completes and its deltaLink is saved. On a large
+		// drive this turns an OOM/restart mid-first-sync into a resume rather than a full re-scan.
+		boolValues["resumable_delta_enumeration"] = true;
 		// Do we disable notifications?
 		boolValues["disable_notifications"] = false;
 		// Do we bypass all the download validation? 

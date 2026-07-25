@@ -107,6 +107,17 @@ class SyncEngine {
 	// Runtime-tunable via the 'stream_flush_threshold' config option (0 disables streaming).
 	// Cached once at enumeration start so it cannot change mid-run.
 	size_t streamFlushThreshold = 5000;
+	// Resumable full enumeration: persist the @odata.nextLink checkpoint to a 'delta_resume'
+	// sidecar file after each streaming flush so an interrupted full enumeration resumes from the
+	// last committed bundle instead of re-scanning the whole drive. Cached at enumeration start.
+	bool resumableDeltaEnumeration = true;
+	// Convergence passes to run after a full enumeration completes (see 'delta_convergence_max_passes').
+	long deltaConvergenceMaxPasses = 3;
+	// Set true by fetchOneDriveDeltaAPIResponse() when the just-completed run was a native FULL
+	// enumeration (started with no deltaLink). Read by syncOneDriveAccountToLocalDisk() to decide
+	// whether to run the convergence loop. A full enumeration is not a point-in-time snapshot, so
+	// concurrent online moves/changes may need one or more follow-up incremental passes to settle.
+	bool performedFullEnumeration = false;
 	// Array of JSON items which are files that are not 'root', skipped or to be deleted, that need to be downloaded
 	JSONValue[] fileJSONItemsToDownload;
 	// Array of paths that failed to download
@@ -913,10 +924,38 @@ class SyncEngine {
 		
 		// Fetch the API response of /delta to track changes that were performed online
 		fetchOneDriveDeltaAPIResponse();
-		
+
 		// Process any download activities or cleanup actions
 		processDownloadActivities();
-		
+
+		// Convergence loop. A full online enumeration is NOT a point-in-time snapshot: items that
+		// move/rename/change while the (long) enumeration is running can leave the local state
+		// transiently inconsistent -- a file at its old path, a missing item, a duplicate. Microsoft
+		// Graph guarantees convergence via replay: any change during the enumeration is also returned
+		// when we next query with the deltaLink we just saved. So after a full enumeration only, re-run
+		// /delta from that fresh deltaLink until a pass applies nothing (converged) or we hit the pass
+		// cap. Each pass is a cheap incremental changeset. Incremental 15-min passes never enter here
+		// (performedFullEnumeration is false) -- they already self-heal on the next monitor cycle.
+		if (performedFullEnumeration && (deltaConvergenceMaxPasses > 0) && !exitHandlerTriggered) {
+			bool converged = false;
+			for (long convergencePass = 1; convergencePass <= deltaConvergenceMaxPasses; convergencePass++) {
+				if (exitHandlerTriggered) break;
+				processedCount = 0;
+				// Uses the saved deltaLink now, so this is a cheap incremental pass (not a full scan)
+				fetchOneDriveDeltaAPIResponse();
+				processDownloadActivities();
+				if (processedCount == 0) {
+					if (debugLogging) {addLogEntry("Convergence reached after full enumeration on pass " ~ to!string(convergencePass), ["debug"]);}
+					converged = true;
+					break;
+				}
+				addLogEntry("Post-enumeration convergence pass " ~ to!string(convergencePass) ~ " applied " ~ to!string(processedCount) ~ " item(s) that changed online during the full scan", ["verbose"]);
+			}
+			if (!converged && !exitHandlerTriggered) {
+				addLogEntry("Online data still changing after " ~ to!string(deltaConvergenceMaxPasses) ~ " convergence pass(es); the next sync cycle will continue converging");
+			}
+		}
+
 		// If singleDirectoryScope is false, we are not targeting a single directory
 		// but if true, the target 'could' be a shared folder - so dont try and scan it again
 		if (!singleDirectoryScope) {
@@ -1242,6 +1281,12 @@ class SyncEngine {
 		// Cache the streaming flush threshold once for this enumeration (0 = streaming disabled)
 		streamFlushThreshold = cast(size_t) max(0, appConfig.getValueLong("stream_flush_threshold"));
 
+		// Cache resumable-enumeration + convergence settings once for this enumeration
+		resumableDeltaEnumeration = appConfig.getValueBool("resumable_delta_enumeration");
+		deltaConvergenceMaxPasses = appConfig.getValueLong("delta_convergence_max_passes");
+		// Assume not a full enumeration until we determine currentDeltaLink is empty on the native path
+		performedFullEnumeration = false;
+
 		// Reset generatedSimulatedDeltaResponse
 		addLogEntry("Reset generatedSimulatedDeltaResponse as 'false'", ["debug"]);
 		generatedSimulatedDeltaResponse = false;
@@ -1354,7 +1399,29 @@ class SyncEngine {
 					if (debugLogging) {addLogEntry("Using cached deltaLink", ["debug"]);}
 				}
 			}
-			
+
+			// Resumable full enumeration: if a prior full enumeration was interrupted (OOM, restart,
+			// SIGTERM), a 'delta_resume' checkpoint holds the @odata.nextLink to continue from. Only
+			// consult it when we would otherwise do a FULL scan (currentDeltaLink is empty) -- resuming
+			// re-fetches just the not-yet-committed tail instead of the whole drive. Interrupted
+			// *incremental* runs are already cheap and are not resumed here. If the checkpoint token has
+			// since expired the API returns 410, which getDeltaChangesByItemId() transparently retries as
+			// a fresh full scan, so a stale checkpoint is self-correcting.
+			bool fullEnumerationInProgress = false;
+			if (resumableDeltaEnumeration && !dryRun && currentDeltaLink.empty) {
+				string resumeLink = readDeltaResumeCheckpoint(driveIdToQuery);
+				if (!resumeLink.empty) {
+					addLogEntry("Resuming an interrupted full online enumeration from the last committed checkpoint");
+					if (debugLogging) {addLogEntry("Using delta_resume checkpoint nextLink: " ~ resumeLink, ["debug"]);}
+					currentDeltaLink = resumeLink;
+					fullEnumerationInProgress = true;
+				}
+			}
+			// A fresh full scan (no deltaLink and no resume checkpoint) is also a full enumeration
+			if (currentDeltaLink.empty) {
+				fullEnumerationInProgress = true;
+			}
+
 			// Dynamic output for non-verbose and verbose run so that the user knows something is being retrieved from the OneDrive API
 			if (appConfig.verbosityCount == 0) {
 				if (!appConfig.suppressLoggingOutput) {
@@ -1506,6 +1573,15 @@ class SyncEngine {
 				// A threshold of 0 disables streaming (accumulate the whole drive, as upstream does).
 				if ((streamFlushThreshold > 0) && (jsonItemsToProcess.length >= streamFlushThreshold)) {
 					flushAccumulatedJSONItems();
+					// Resumable enumeration: the flush just committed every accumulated bundle to
+					// items.sqlite3, and currentDeltaLink already points at the NEXT bundle to fetch.
+					// Persist it now so an interruption resumes from here. Durability order matters:
+					// items are committed (inside the flush) BEFORE this checkpoint is written, so a
+					// crash between them only re-processes an already-committed bundle (idempotent
+					// upsert), never skips one. Only for full enumerations -- incrementals are cheap.
+					if (fullEnumerationInProgress && resumableDeltaEnumeration && !dryRun && !currentDeltaLink.empty) {
+						writeDeltaResumeCheckpoint(driveIdToQuery, currentDeltaLink);
+					}
 				}
 
 				// Clear up this data
@@ -1548,7 +1624,12 @@ class SyncEngine {
 				if (debugLogging) {addLogEntry("Unsetting fullScanTrueUpRequired as this has been performed", ["debug"]);}
 				appConfig.fullScanTrueUpRequired = false;
 			}
-			
+
+			// Flag whether a native full enumeration completed cleanly, so syncOneDriveAccountToLocalDisk()
+			// can run the post-enumeration convergence loop. Do NOT flag if the run was interrupted
+			// (exitHandlerTriggered) -- a partial enumeration has not settled and its deltaLink was not saved.
+			performedFullEnumeration = fullEnumerationInProgress && !exitHandlerTriggered;
+
 			// Cleanup deltaChanges as this is no longer needed
 			deltaChanges = null;
 		} else {
@@ -2851,6 +2932,79 @@ class SyncEngine {
 		GC.collect();
 	}
 
+	// ---- Resumable full enumeration: 'delta_resume' sidecar file --------------------------------
+	// The resume checkpoint is stored in a small JSON file in the config directory (NOT in the item
+	// database, so there is no schema version bump and therefore no forced --resync). It maps a
+	// per-drive key -> the @odata.nextLink to resume a full enumeration from. Presence of an entry
+	// means "a full enumeration for this drive is in progress and not yet finalised"; the entry is
+	// removed once the enumeration completes and its deltaLink is saved. Keyed by driveId alone
+	// (lower-cased for stability against the personal-account driveId normalisation) since each
+	// drive has exactly one enumeration root.
+
+	// Full path of the resume sidecar file
+	private string deltaResumeFilePath() {
+		return buildNormalizedPath(buildPath(appConfig.configDirName, "delta_resume"));
+	}
+
+	// Normalise the checkpoint key so writes/reads/clears always agree
+	private string deltaResumeKey(string driveId) {
+		return transformToLowerCase(strip(driveId));
+	}
+
+	// Load the whole checkpoint map (empty object on missing/unreadable/invalid file)
+	private JSONValue readDeltaResumeMap() {
+		string path = deltaResumeFilePath();
+		if (!exists(path)) return parseJSON("{}");
+		try {
+			JSONValue parsed = parseJSON(readText(path));
+			if (parsed.type() != JSONType.object) return parseJSON("{}");
+			return parsed;
+		} catch (Exception e) {
+			if (debugLogging) {addLogEntry("Could not read/parse delta_resume checkpoint file, ignoring: " ~ e.msg, ["debug"]);}
+			return parseJSON("{}");
+		}
+	}
+
+	// Atomically persist the checkpoint map (write to a temp file, then rename over the target)
+	private void writeDeltaResumeMap(JSONValue map) {
+		string path = deltaResumeFilePath();
+		string tmpPath = path ~ ".tmp";
+		try {
+			std.file.write(tmpPath, toJSON(map));
+			rename(tmpPath, path);
+		} catch (Exception e) {
+			addLogEntry("WARNING: Failed to persist delta_resume checkpoint (resume-on-restart may be unavailable): " ~ e.msg);
+			if (exists(tmpPath)) { try { remove(tmpPath); } catch (Exception) {} }
+		}
+	}
+
+	// Return the resume nextLink for a drive, or null if none recorded
+	string readDeltaResumeCheckpoint(string driveId) {
+		JSONValue map = readDeltaResumeMap();
+		string key = deltaResumeKey(driveId);
+		if (key in map) return map[key].str;
+		return null;
+	}
+
+	// Record/update the resume nextLink for a drive
+	void writeDeltaResumeCheckpoint(string driveId, string nextLink) {
+		if (strip(nextLink).empty) return;
+		JSONValue map = readDeltaResumeMap();
+		map[deltaResumeKey(driveId)] = JSONValue(nextLink);
+		writeDeltaResumeMap(map);
+	}
+
+	// Remove the resume entry for a drive once its enumeration has completed
+	void clearDeltaResumeCheckpoint(string driveId) {
+		JSONValue map = readDeltaResumeMap();
+		string key = deltaResumeKey(driveId);
+		if (key in map) {
+			map.object.remove(key);
+			writeDeltaResumeMap(map);
+		}
+	}
+	// ---------------------------------------------------------------------------------------------
+
 	// Perform the download of any required objects in parallel
 	void processDownloadActivities() {
 		// Function Start Time
@@ -2934,7 +3088,14 @@ class SyncEngine {
 				itemDB.setDeltaLink(deltaLinkCache.driveId, deltaLinkCache.itemId, deltaLinkCache.latestDeltaLink);
 				
 				// Now that the DB is updated, when we perform the last examination of the most recent online data, cache this so this can be obtained this from memory
-				cacheLatestDeltaLink(deltaLinkInfo, deltaLinkCache.driveId, deltaLinkCache.latestDeltaLink);		
+				cacheLatestDeltaLink(deltaLinkInfo, deltaLinkCache.driveId, deltaLinkCache.latestDeltaLink);
+
+				// The enumeration for this drive completed and its deltaLink is now durable in the DB.
+				// Clear any resume checkpoint so the next run starts as a normal incremental instead of
+				// re-fetching the (already-applied) tail. Safe to clear only here, after setDeltaLink.
+				if (resumableDeltaEnumeration && !dryRun) {
+					clearDeltaResumeCheckpoint(deltaLinkCache.driveId);
+				}
 			}
 		} else {
 			// exitHandlerTriggered triggered
