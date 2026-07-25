@@ -938,21 +938,28 @@ class SyncEngine {
 		// (performedFullEnumeration is false) -- they already self-heal on the next monitor cycle.
 		if (performedFullEnumeration && (deltaConvergenceMaxPasses > 0) && !exitHandlerTriggered) {
 			bool converged = false;
+			long convergencePassesRun = 0;
+			long convergenceItemsApplied = 0;
 			for (long convergencePass = 1; convergencePass <= deltaConvergenceMaxPasses; convergencePass++) {
 				if (exitHandlerTriggered) break;
+				convergencePassesRun = convergencePass;
 				processedCount = 0;
 				// Uses the saved deltaLink now, so this is a cheap incremental pass (not a full scan)
 				fetchOneDriveDeltaAPIResponse();
 				processDownloadActivities();
 				if (processedCount == 0) {
-					if (debugLogging) {addLogEntry("Convergence reached after full enumeration on pass " ~ to!string(convergencePass), ["debug"]);}
 					converged = true;
 					break;
 				}
-				addLogEntry("Post-enumeration convergence pass " ~ to!string(convergencePass) ~ " applied " ~ to!string(processedCount) ~ " item(s) that changed online during the full scan", ["verbose"]);
+				convergenceItemsApplied += processedCount;
+				if (verboseLogging) {addLogEntry("Post-enumeration convergence pass " ~ to!string(convergencePass) ~ " applied " ~ to!string(processedCount) ~ " item(s) that changed online during the full scan", ["verbose"]);}
 			}
-			if (!converged && !exitHandlerTriggered) {
-				addLogEntry("Online data still changing after " ~ to!string(deltaConvergenceMaxPasses) ~ " convergence pass(es); the next sync cycle will continue converging");
+			// One always-visible summary per full scan so convergence is observable in prod logs
+			// (a clean scan converges on pass 1 with 0 items -- still logged, so "it ran" is verifiable).
+			if (converged) {
+				addLogEntry("Post-enumeration convergence complete: settled after " ~ to!string(convergencePassesRun) ~ " pass(es), " ~ to!string(convergenceItemsApplied) ~ " item(s) applied");
+			} else if (!exitHandlerTriggered) {
+				addLogEntry("Post-enumeration convergence incomplete: online data still changing after " ~ to!string(deltaConvergenceMaxPasses) ~ " pass(es) (" ~ to!string(convergenceItemsApplied) ~ " item(s) applied); the next sync cycle will continue converging");
 			}
 		}
 
